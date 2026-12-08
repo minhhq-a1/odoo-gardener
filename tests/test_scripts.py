@@ -332,6 +332,49 @@ def test_three():
             self.assertIn("overall_score: 82.5", rendered)
             self.assertIn("duplicate-xml-id", rendered)
 
+    def test_scan_weeds_scope_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root)
+            (root / "mod_billing").mkdir()
+            (root / "mod_other").mkdir()
+            billing_file = root / "mod_billing" / "models.py"
+            other_file = root / "mod_other" / "models.py"
+
+            for idx in range(3):
+                billing_file.write_text(
+                    f"import requests\n# touch {idx}\nrequests.get('https://api.example.test/{idx}')\n",
+                    encoding="utf-8",
+                )
+                other_file.write_text(
+                    f"import requests\n# touch {idx}\nrequests.get('https://other.example.test/{idx}')\n",
+                    encoding="utf-8",
+                )
+                _git(root, "add", "mod_billing/models.py", "mod_other/models.py")
+                _git(root, "commit", "-m", f"touch {idx}")
+
+            report = scan_weeds.scan_repository(root, commits=10, churn_threshold=3, scopes=("mod_billing",))
+            self.assertEqual(report["files_scanned"], 1)
+            self.assertEqual(report["scopes"], ["mod_billing"])
+            self.assertTrue(report["findings"])
+            self.assertTrue(all(f["file"].startswith("mod_billing/") for f in report["findings"]))
+            self.assertEqual([h["file"] for h in report["churn_hotspots"]], ["mod_billing/models.py"])
+            rendered = scan_weeds.format_human(report)
+            self.assertIn("Scope: mod_billing", rendered)
+
+            # Missing scope must scan 0 files rather than falling back to the whole repo
+            missing_report = scan_weeds.scan_repository(root, commits=10, scopes=("does_not_exist",))
+            self.assertEqual(missing_report["files_scanned"], 0)
+            self.assertEqual(missing_report["findings"], [])
+            self.assertEqual(missing_report["scopes"], [])
+            self.assertTrue(any("Scope not found" in w for w in missing_report["warnings"]))
+
+            # Escaping scope must be rejected with a warning and scan 0 files
+            escaping_report = scan_weeds.scan_repository(root, commits=10, scopes=("../outside",))
+            self.assertEqual(escaping_report["files_scanned"], 0)
+            self.assertEqual(escaping_report["findings"], [])
+            self.assertTrue(any("outside repo" in w for w in escaping_report["warnings"]))
+
 
 class TestReplay(unittest.TestCase):
     def test_replay_proven_and_unproven_and_worktree_cleanup(self) -> None:

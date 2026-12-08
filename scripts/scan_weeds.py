@@ -123,6 +123,39 @@ def is_excluded(rel_path: Path, excludes: tuple[str, ...]) -> bool:
     return False
 
 
+def _normalize_scopes(repo: Path, scopes: tuple[str, ...]) -> tuple[tuple[Path, ...], list[str]]:
+    """Resolve user-provided scopes relative to repo, warning on missing or escaping paths."""
+    repo_root = repo.resolve()
+    normalized: list[Path] = []
+    seen: set[Path] = set()
+    warnings: list[str] = []
+    for raw in scopes:
+        if not raw:
+            continue
+        candidate = (repo_root / raw).resolve()
+        if candidate != repo_root and not candidate.is_relative_to(repo_root):
+            warnings.append(f"Scope ignored (outside repo): {raw}")
+            continue
+        if not candidate.exists():
+            warnings.append(f"Scope not found: {raw}")
+            continue
+        rel = Path(".") if candidate == repo_root else candidate.relative_to(repo_root)
+        if rel not in seen:
+            seen.add(rel)
+            normalized.append(rel)
+    return tuple(normalized), warnings
+
+
+def _in_scopes(rel_path: Path, scopes: tuple[Path, ...]) -> bool:
+    """Return True when scopes is empty or rel_path falls inside any normalized scope."""
+    if not scopes:
+        return True
+    for scope in scopes:
+        if scope == Path(".") or rel_path == scope or rel_path.is_relative_to(scope):
+            return True
+    return False
+
+
 def is_test_file(rel_path: Path) -> bool:
     """Return True if the file is inside a tests directory or follows test_*.py / *_test.py."""
     name = rel_path.name
@@ -726,14 +759,19 @@ def compute_churn_hotspots(
     commits: int,
     churn_threshold: int,
     excludes: tuple[str, ...],
+    scopes: tuple[Path, ...] = (),
 ) -> tuple[int, list[dict[str, Any]], list[str]]:
     """Return (commits_scanned, hotspots, warnings) from recent git history."""
     warnings: list[str] = []
     if commits <= 0:
         return 0, [], warnings
 
+    git_cmd = ["git", "log", f"-n{commits}", "--name-only", "--pretty=format:__COMMIT__%H"]
+    if scopes and Path(".") not in scopes:
+        git_cmd.extend(["--", *[s.as_posix() for s in scopes]])
+
     proc = subprocess.run(
-        ["git", "log", f"-n{commits}", "--name-only", "--pretty=format:__COMMIT__%H"],
+        git_cmd,
         cwd=repo,
         capture_output=True,
         text=True,
@@ -757,7 +795,7 @@ def compute_churn_hotspots(
             commit_count += 1
             continue
         rel = Path(line)
-        if rel.name == "__manifest__.py" or is_excluded(rel, excludes):
+        if rel.name == "__manifest__.py" or is_excluded(rel, excludes) or not _in_scopes(rel, scopes):
             continue
         current_files.add(line)
 
@@ -878,66 +916,88 @@ def scan_repository(
     churn_threshold: int = 3,
     excludes: tuple[str, ...] = DEFAULT_EXCLUDES,
     include_odoo_doctor: bool = False,
+    scopes: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Scan all Python files in repo and collect findings + churn hotspots."""
     findings: list[dict[str, Any]] = []
     warnings: list[str] = []
     files_scanned = 0
+    scope_requested = bool(scopes)
+    norm_scopes, scope_warnings = _normalize_scopes(repo, scopes)
+    warnings.extend(scope_warnings)
 
-    for py_file in sorted(repo.rglob("*.py")):
-        rel = py_file.relative_to(repo)
-        if is_excluded(rel, excludes):
-            continue
-        files_scanned += 1
-        try:
-            source = py_file.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            warnings.append(f"{rel.as_posix()}: skipped (decode error: {exc})")
-            continue
+    if scope_requested and not norm_scopes:
+        commits_scanned, hotspots, churn_warnings = 0, [], []
+    else:
+        for py_file in sorted(repo.rglob("*.py")):
+            rel = py_file.relative_to(repo)
+            if is_excluded(rel, excludes) or not _in_scopes(rel, norm_scopes):
+                continue
+            files_scanned += 1
+            try:
+                source = py_file.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                warnings.append(f"{rel.as_posix()}: skipped (decode error: {exc})")
+                continue
 
-        lines = source.splitlines()
-        findings.extend(scan_suppressions(rel, lines))
-        findings.extend(scan_unexplained_workarounds(rel, source))
+            lines = source.splitlines()
+            findings.extend(scan_suppressions(rel, lines))
+            findings.extend(scan_unexplained_workarounds(rel, source))
 
-        if rel.name == "__manifest__.py":
-            findings.extend(scan_manifest(rel, source))
-            continue
+            if rel.name == "__manifest__.py":
+                findings.extend(scan_manifest(rel, source))
+                continue
 
-        try:
-            tree = ast.parse(source, filename=rel.as_posix())
-        except SyntaxError as exc:
-            warnings.append(f"{rel.as_posix()}: skipped AST scan (SyntaxError line {exc.lineno})")
-            continue
+            try:
+                tree = ast.parse(source, filename=rel.as_posix())
+            except SyntaxError as exc:
+                warnings.append(f"{rel.as_posix()}: skipped AST scan (SyntaxError line {exc.lineno})")
+                continue
 
-        has_requests_import = any(
-            (isinstance(n, ast.Import) and any(alias.name == "requests" for alias in n.names))
-            or (isinstance(n, ast.ImportFrom) and n.module == "requests")
-            for n in ast.walk(tree)
+            has_requests_import = any(
+                (isinstance(n, ast.Import) and any(alias.name == "requests" for alias in n.names))
+                or (isinstance(n, ast.ImportFrom) and n.module == "requests")
+                for n in ast.walk(tree)
+            )
+            test_flag = is_test_file(rel)
+            ci_script_flag = is_ci_script(rel)
+            visitor = _OdooAstVisitor(
+                rel.as_posix(),
+                lines,
+                test_flag,
+                has_requests_import,
+                skip_orm_rules=ci_script_flag,
+            )
+            visitor.visit(tree)
+            findings.extend(visitor.findings)
+
+            if test_flag:
+                findings.extend(scan_overmocked_test(rel, tree, source))
+
+        commits_scanned, hotspots, churn_warnings = compute_churn_hotspots(
+            repo, commits, churn_threshold, excludes, scopes=norm_scopes
         )
-        test_flag = is_test_file(rel)
-        ci_script_flag = is_ci_script(rel)
-        visitor = _OdooAstVisitor(
-            rel.as_posix(),
-            lines,
-            test_flag,
-            has_requests_import,
-            skip_orm_rules=ci_script_flag,
-        )
-        visitor.visit(tree)
-        findings.extend(visitor.findings)
-
-        if test_flag:
-            findings.extend(scan_overmocked_test(rel, tree, source))
-
-    commits_scanned, hotspots, churn_warnings = compute_churn_hotspots(
-        repo, commits, churn_threshold, excludes
-    )
     warnings.extend(churn_warnings)
 
     doctor_summary: dict[str, Any] | None = None
-    if include_odoo_doctor:
+    if include_odoo_doctor and (not scope_requested or norm_scopes):
         doctor_summary, doctor_warnings = run_odoo_doctor(repo)
         warnings.extend(doctor_warnings)
+        if doctor_summary and norm_scopes and Path(".") not in norm_scopes:
+            doctor_summary["top_fix_priorities"] = [
+                item
+                for item in doctor_summary.get("top_fix_priorities", [])
+                if isinstance(item.get("file_path"), str)
+                and item["file_path"]
+                and _in_scopes(Path(item["file_path"]), norm_scopes)
+            ]
+            scoped_roots = {s.parts[0] for s in norm_scopes if s.parts}
+            if scoped_roots:
+                doctor_summary["modules"] = {
+                    name: info
+                    for name, info in doctor_summary.get("modules", {}).items()
+                    if name in scoped_roots
+                }
 
     by_category: dict[str, int] = collections.Counter(f["category"] for f in findings)
     by_rule: dict[str, int] = collections.Counter(f["rule"] for f in findings)
@@ -958,6 +1018,8 @@ def scan_repository(
         },
         "warnings": warnings,
     }
+    if scope_requested:
+        report["scopes"] = [s.as_posix() for s in norm_scopes]
     if doctor_summary is not None:
         report["odoo_doctor"] = doctor_summary
     return report
@@ -986,10 +1048,16 @@ def format_human(report: dict[str, Any]) -> str:
     """Format scan results as a concise human-readable report."""
     lines = [
         f"Repo: {report['repo']}",
-        f"Python files scanned: {report['files_scanned']} | Commits scanned: {report['commits_scanned']}",
-        f"Total findings: {report['summary']['total_findings']} across {report['summary']['affected_files']} files",
-        "",
     ]
+    if report.get("scopes"):
+        lines.append(f"Scope: {', '.join(report['scopes'])}")
+    lines.extend(
+        [
+            f"Python files scanned: {report['files_scanned']} | Commits scanned: {report['commits_scanned']}",
+            f"Total findings: {report['summary']['total_findings']} across {report['summary']['affected_files']} files",
+            "",
+        ]
+    )
 
     hotspots = report["churn_hotspots"]
     lines.append(f"Churn hotspots (touched >= {report['churn_threshold']} in last {report['commits_scanned']} commits): {len(hotspots)}")
@@ -1064,6 +1132,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--commits", type=int, default=20, help="Recent commits for churn analysis (default: 20)")
     parser.add_argument("--churn-threshold", type=int, default=3, help="Min touches to flag hotspot (default: 3)")
     parser.add_argument("--exclude", action="append", default=[], help="Additional glob/dir to exclude (repeatable)")
+    parser.add_argument(
+        "--scope",
+        action="append",
+        default=[],
+        help="Limit scan and churn analysis to repo-relative subdir/file (repeatable)",
+    )
     parser.add_argument("--json", action="store_true", help="Output JSON")
     parser.add_argument(
         "--odoo-doctor",
@@ -1092,6 +1166,7 @@ def main(argv: list[str] | None = None) -> int:
         churn_threshold=args.churn_threshold,
         excludes=excludes,
         include_odoo_doctor=args.odoo_doctor,
+        scopes=tuple(args.scope),
     )
     if args.watchlist:
         update_watchlist(Path(args.watchlist).expanduser(), report)

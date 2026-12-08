@@ -5,7 +5,7 @@
 
 An AI agent skill (`SKILL.md` standard) for periodic codebase gardening on **Odoo 20 / Python** repositories.
 
-Instead of letting `AGENTS.md` or `CLAUDE.md` grow into walls of prose instructions that agents ignore, `odoo-gardener` scans git churn hotspots and Odoo-specific anti-patterns ("weeds"), turns recurring issues into **deterministic guardrails** (shared helpers, linter/AST checks, regression tests), proves each check against real git history, and outputs either a read-only report (`dry-run`) or one small verified Draft PR per weed class (`draft-pr`).
+Instead of letting `AGENTS.md` or `CLAUDE.md` grow into walls of prose instructions that agents ignore, `odoo-gardener` scans git churn hotspots and Odoo-specific anti-patterns ("weeds"), turns recurring issues into **deterministic guardrails** (shared helpers, linter/AST checks, regression tests), proves each check against real git history, and supports three modes: a read-only weekly report (`dry-run`), a deep 8-area agent-proofing audit (`audit`), or one small verified Draft PR per weed class (`draft-pr`).
 
 ## Features
 
@@ -49,11 +49,11 @@ python3 ~/.agents/skills/odoo-gardener/tests/test_scripts.py
 python3 ~/.agents/skills/odoo-gardener/scripts/scan_weeds.py --repo /path/to/odoo-repo --commits 20
 ```
 
-Machine-readable JSON with recurrence watchlist:
+Machine-readable JSON with subsystem `--scope` and recurrence watchlist:
 
 ```bash
 python3 ~/.agents/skills/odoo-gardener/scripts/scan_weeds.py \
-  --repo /path/to/odoo-repo --commits 20 --json \
+  --repo /path/to/odoo-repo --scope omni_shopee_wallet --commits 20 --json \
   --watchlist ~/.agents/state/odoo-gardener/my-repo.tsv
 ```
 
@@ -61,6 +61,8 @@ python3 ~/.agents/skills/odoo-gardener/scripts/scan_weeds.py \
 
 - **Dry-run (read-only, default):**
   > Run `odoo-gardener` in `dry-run` mode on this repository and give me the top 1–2 guardrail recommendations. Do not modify files.
+- **Deep Audit (read-only 8-area agent-proofing pass):**
+  > Run `odoo-gardener` in `audit` mode (optionally narrowed to `--scope <subdir>`) and produce the baseline + prioritized roadmap without modifying files.
 - **Draft PR mode (1 weed class = 1 small Draft PR):**
   > Run `odoo-gardener` in `draft-pr` mode on this repository for `<weed/rule>`. Prove it with `replay.py` and `guard_patch.py` before opening a Draft PR.
 
@@ -88,14 +90,15 @@ odoo-gardener/
 ├── LICENSE
 ├── reference/
 │   ├── odoo-weeds.md                         # 11 rules, exceptions, ladder & .garden/rules.md schema
+│   ├── audit-framework.md                    # 8-area deep agent-proofing audit methodology
 │   └── github-actions-gardener.yml           # 3-stage GitHub Actions workflow template
 ├── scripts/
-│   ├── scan_weeds.py                         # AST + token + git churn scanner
+│   ├── scan_weeds.py                         # AST + token + git churn scanner (--scope supported)
 │   ├── replay.py                             # Worktree historical replay & fixture prover
 │   ├── ratchet.py                            # Baseline lock & regression checker
 │   └── guard_patch.py                        # Diff safety gate before PR creation
 └── tests/
-    └── test_scripts.py                       # Stdlib unit test suite (9 tests)
+    └── test_scripts.py                       # Stdlib unit test suite (11 tests)
 ```
 
 ## Credits & License
