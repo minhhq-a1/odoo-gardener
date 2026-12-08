@@ -1,5 +1,8 @@
 # odoo-gardener
 
+[![Tests](https://github.com/minhhq-a1/odoo-gardener/actions/workflows/test.yml/badge.svg)](https://github.com/minhhq-a1/odoo-gardener/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 An AI agent skill (`SKILL.md` standard) for periodic codebase gardening on **Odoo 20 / Python** repositories.
 
 Instead of letting `AGENTS.md` or `CLAUDE.md` grow into walls of prose instructions that agents ignore, `odoo-gardener` scans git churn hotspots and Odoo-specific anti-patterns ("weeds"), turns recurring issues into **deterministic guardrails** (shared helpers, linter/AST checks, regression tests), proves each check against real git history, and outputs either a read-only report (`dry-run`) or one small verified Draft PR per weed class (`draft-pr`).
