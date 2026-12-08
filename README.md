@@ -1,0 +1,91 @@
+# odoo-gardener
+
+An AI agent skill (`SKILL.md` standard) for periodic codebase gardening on **Odoo 20 / Python** repositories.
+
+Instead of letting `AGENTS.md` or `CLAUDE.md` grow into walls of prose instructions that agents ignore, `odoo-gardener` scans git churn hotspots and Odoo-specific anti-patterns ("weeds"), turns recurring issues into **deterministic guardrails** (shared helpers, linter/AST checks, regression tests), proves each check against real git history, and outputs either a read-only report (`dry-run`) or one small verified Draft PR per weed class (`draft-pr`).
+
+## Features
+
+- **Zero external Python dependencies**: All scripts use Python **3.9+** standard library only (`ast`, `tokenize`, `subprocess`, `unittest`).
+- **11 Odoo 20 & Python rules across 4 categories** ([`scripts/scan_weeds.py`](scripts/scan_weeds.py)):
+  - **ORM & Multi-company**: `orm-n-plus-one`, `orm-sudo-unexplained`, `orm-missing-super`, `orm-search-no-company` (with AST prefix-polish domain parsing)
+  - **Security & Real Data**: `sec-http-no-timeout`, `sec-logger-secret`
+  - **Comments & Suppressions**: `sec-bad-suppression`, `comment-unexplained-workaround`
+  - **Community & Odoo 20 Compatibility**: `compat-ee-depends`, `compat-untranslated-error`, `compat-overmocked-test`
+- **Churn hotspot detection**: Flags files touched in $\ge 3$ of the last 20 commits (configurable).
+- **Replay proof gate ([`scripts/replay.py`](scripts/replay.py))**: Runs your new check in a temporary git worktree against a buggy historical commit (`--before-fix`) or failing fixture (`--fixture-fail`) and current HEAD (`--check-current`). Missing proof = `UNPROVEN` (no PR opened).
+- **Ratchet baselines ([`scripts/ratchet.py`](scripts/ratchet.py))**: Automatically recommends a `.garden/baseline.json` ratchet when a new rule hits $>15$ violations or $>25$ files, blocking only new regressions without mass-editing legacy code.
+- **Hard patch safety gate ([`scripts/guard_patch.py`](scripts/guard_patch.py))**: Blocks weakening existing tests/lint configs, adding bare suppressions, or modifying protected files (`.github/workflows/*`, lockfiles, `~/.agents/skills/*`).
+- **Automated scheduling**: Includes a weekly Antigravity `/automation` prompt in [`SKILL.md`](SKILL.md) and a ready-to-use GitHub Actions workflow template at [`reference/github-actions-gardener.yml`](reference/github-actions-gardener.yml).
+
+## Requirements
+
+- Python 3.9+
+- `git`
+- `gh` CLI (only required for `draft-pr` mode)
+
+## Installation
+
+Clone directly into your agent skills directory (`~/.agents/skills/odoo-gardener`, compatible with Antigravity, Codex CLI, Claude Code, and Cursor):
+
+```bash
+git clone https://github.com/<your-username>/odoo-gardener.git ~/.agents/skills/odoo-gardener
+```
+
+Verify the bundled scripts and tests:
+
+```bash
+python3 ~/.agents/skills/odoo-gardener/tests/test_scripts.py
+```
+
+## Quick Start
+
+### 1. Run the deterministic scanner directly
+
+```bash
+python3 ~/.agents/skills/odoo-gardener/scripts/scan_weeds.py --repo /path/to/odoo-repo --commits 20
+```
+
+Machine-readable JSON with recurrence watchlist:
+
+```bash
+python3 ~/.agents/skills/odoo-gardener/scripts/scan_weeds.py \
+  --repo /path/to/odoo-repo --commits 20 --json \
+  --watchlist ~/.agents/state/odoo-gardener/my-repo.tsv
+```
+
+### 2. Ask your coding agent to run a pass
+
+- **Dry-run (read-only, default):**
+  > Run `odoo-gardener` in `dry-run` mode on this repository and give me the top 1–2 guardrail recommendations. Do not modify files.
+- **Draft PR mode (1 weed class = 1 small Draft PR):**
+  > Run `odoo-gardener` in `draft-pr` mode on this repository for `<weed/rule>`. Prove it with `replay.py` and `guard_patch.py` before opening a Draft PR.
+
+### 3. Weekly GitHub Actions automation
+
+Copy [`reference/github-actions-gardener.yml`](reference/github-actions-gardener.yml) into your repository's `.github/workflows/odoo-gardener.yml`. The workflow separates the untrusted scan/agent stage from an independent verification gate (`guard_patch.py`, `replay.py`, repo lint/tests) before publishing any Draft PR.
+
+## Repository Layout
+
+```text
+odoo-gardener/
+├── SKILL.md                                  # Agent workflow & safety rules
+├── README.md
+├── LICENSE
+├── reference/
+│   ├── odoo-weeds.md                         # 11 rules, exceptions, ladder & .garden/rules.md schema
+│   └── github-actions-gardener.yml           # 3-stage GitHub Actions workflow template
+├── scripts/
+│   ├── scan_weeds.py                         # AST + token + git churn scanner
+│   ├── replay.py                             # Worktree historical replay & fixture prover
+│   ├── ratchet.py                            # Baseline lock & regression checker
+│   └── guard_patch.py                        # Diff safety gate before PR creation
+└── tests/
+    └── test_scripts.py                       # Stdlib unit test suite (9 tests)
+```
+
+## Credits & License
+
+Inspired by codebase gardening workflows by Lauren Tan ([@poteto](https://x.com/poteto)), [subsy/gardener](https://github.com/subsy/gardener), and [modernEngineer](https://modernengineer.dev/vi/library/codebase-gardener), purpose-built with deterministic Python tooling for Odoo 20 repositories.
+
+Licensed under the [MIT License](LICENSE).

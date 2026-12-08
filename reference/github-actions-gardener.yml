@@ -1,0 +1,170 @@
+name: Odoo Gardener
+
+on:
+  schedule:
+    # Weekly Monday 09:00 Asia/Ho_Chi_Minh (02:00 UTC)
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode (dry-run reports only; draft-pr creates a Draft PR after verification gates)"
+        required: true
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - draft-pr
+      commits:
+        description: "Number of recent commits to scan for churn hotspots"
+        required: false
+        default: "20"
+        type: string
+
+# Minimal permissions needed for draft-pr mode.
+# Note: contents: read suffices if you only ever run dry-run.
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: odoo-gardener-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  garden:
+    runs-on: ubuntu-latest
+    env:
+      GARDEN_MODE: ${{ inputs.mode || 'dry-run' }}
+      GARDEN_COMMITS: ${{ inputs.commits || '20' }}
+      GARDEN_BRANCH: garden/${{ github.run_id }}
+
+    steps:
+      # ------------------------------------------------------------------
+      # Stage 1: Scan / Agent stage (untrusted / analysis phase)
+      # ------------------------------------------------------------------
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Locate or checkout odoo-gardener scripts
+        id: skill
+        run: |
+          # Point SKILL_DIR to where you vendor or install odoo-gardener in CI
+          # (e.g., .github/odoo-gardener or checked out from your tooling repo).
+          SKILL_DIR="${GARDENER_SKILL_DIR:-$HOME/.agents/skills/odoo-gardener}"
+          if [ ! -d "$SKILL_DIR/scripts" ]; then
+            echo "::error::odoo-gardener scripts not found at $SKILL_DIR/scripts. Set GARDENER_SKILL_DIR or install the skill step before scanning."
+            exit 1
+          fi
+          echo "dir=$SKILL_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Run deterministic Odoo 20 weed & churn scan
+        run: |
+          python3 "${{ steps.skill.outputs.dir }}/scripts/scan_weeds.py" \
+            --repo . \
+            --commits "$GARDEN_COMMITS" \
+            --json > /tmp/gardener-scan.json
+
+          python3 "${{ steps.skill.outputs.dir }}/scripts/scan_weeds.py" \
+            --repo . \
+            --commits "$GARDEN_COMMITS" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload dry-run scan report
+        uses: actions/upload-artifact@v4
+        with:
+          name: odoo-gardener-scan-${{ github.run_id }}
+          path: /tmp/gardener-scan.json
+          retention-days: 14
+
+      - name: Create working branch & invoke coding agent (draft-pr mode only)
+        if: env.GARDEN_MODE == 'draft-pr'
+        run: |
+          BRANCH="garden/$(date -u +%Y-%m-%d)-auto"
+          echo "GARDEN_BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          git checkout -b "$BRANCH"
+
+          # ----------------------------------------------------------------
+          # Placeholder: Invoke your CLI coding agent here (Codex / Claude /
+          # Gemini CLI) in non-interactive mode pointing to SKILL.md and
+          # /tmp/gardener-scan.json.
+          # Example:
+          #   codex exec "Follow ${{ steps.skill.outputs.dir }}/SKILL.md in draft-pr mode using /tmp/gardener-scan.json."
+          #
+          # Guardrail: NEVER commit or push inside the agent step; let Stage 2
+          # (Independent Verification Gate) validate all changes outside the agent.
+          # ----------------------------------------------------------------
+          echo "Prepared branch $BRANCH for agent guardrail edits."
+
+      # ------------------------------------------------------------------
+      # Stage 2: Independent Verification Gate (runs outside agent)
+      # ------------------------------------------------------------------
+      - name: Verify patch safety with guard_patch.py
+        if: env.GARDEN_MODE == 'draft-pr'
+        run: |
+          git add -A
+          python3 "${{ steps.skill.outputs.dir }}/scripts/guard_patch.py" \
+            --repo . \
+            --base "origin/${{ github.event.repository.default_branch }}" \
+            --allow-baseline
+
+      - name: Run replay proof (when replay env vars are configured)
+        if: env.GARDEN_MODE == 'draft-pr'
+        run: |
+          if [ -n "${GARDEN_REPLAY_CMD:-}" ] && [ -n "${GARDEN_BEFORE_FIX:-}" ]; then
+            python3 "${{ steps.skill.outputs.dir }}/scripts/replay.py" \
+              --repo . \
+              --before-fix "$GARDEN_BEFORE_FIX" \
+              --cmd "$GARDEN_REPLAY_CMD" \
+              --check-current
+          elif [ -n "${GARDEN_REPLAY_CMD:-}" ] && [ -n "${GARDEN_FIXTURE_FAIL:-}" ]; then
+            python3 "${{ steps.skill.outputs.dir }}/scripts/replay.py" \
+              --repo . \
+              --fixture-fail "$GARDEN_FIXTURE_FAIL" \
+              --cmd "$GARDEN_REPLAY_CMD" \
+              --check-current
+          else
+            echo "::error::UNPROVEN: Set GARDEN_REPLAY_CMD and either GARDEN_BEFORE_FIX or GARDEN_FIXTURE_FAIL before publishing a Draft PR."
+            exit 1
+          fi
+
+      - name: Run repository lint / test verification
+        if: env.GARDEN_MODE == 'draft-pr'
+        run: |
+          # Customize GARDEN_VERIFY_CMD via repository variables/env
+          # e.g., "flake8 . && python3 .github/scripts/check_i18n.py"
+          if [ -n "${GARDEN_VERIFY_CMD:-}" ]; then
+            bash -c "$GARDEN_VERIFY_CMD"
+          else
+            echo "GARDEN_VERIFY_CMD not set; skipping custom repo lint/tests."
+          fi
+
+      # ------------------------------------------------------------------
+      # Stage 3: Publish Draft PR (runs only after Stage 2 passes; never auto-merges)
+      # ------------------------------------------------------------------
+      - name: Commit and open Draft PR
+        if: env.GARDEN_MODE == 'draft-pr'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --cached --quiet; then
+            echo "No changes staged by gardener; skipping Draft PR creation."
+            exit 0
+          fi
+
+          git config user.name "odoo-gardener[bot]"
+          git config user.email "odoo-gardener[bot]@users.noreply.github.com"
+          git commit -m "chore(garden): add verified guardrail"
+          git push -u origin "$GARDEN_BRANCH"
+
+          gh pr create \
+            --draft \
+            --base "${{ github.event.repository.default_branch }}" \
+            --head "$GARDEN_BRANCH" \
+            --title "chore(garden): automated guardrail ($(date -u +%Y-%m-%d))" \
+            --body "Automated Draft PR from odoo-gardener. Passed guard_patch.py, replay.py, and verification gate. Human review required before marking ready or merging."
