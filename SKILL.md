@@ -34,6 +34,7 @@ For full rule definitions, valid Odoo 20 exceptions, and the `.garden/rules.md` 
 2. Read the titles and summary diffs of the last 15–20 commits / merged PRs (`git log -n 20 --oneline`) to spot repeated fix-on-fix patterns in churn hotspots. When inspecting hotspots, also review **Comments & Suppressions**: comments that merely restate the code, unexplained workarounds (`comment-unexplained-workaround`), and correctness-affecting suppressions (`sec-bad-suppression`).
 3. Inspect `~/.agents/state/odoo-gardener/<repo-name>.tsv` (and `.garden/watchlist.tsv` if present) to see which issues keep recurring across cycles.
 4. *(Optional)* If `repo-gardener` is installed, run `npx repo-gardener window --days 14 --json` for additional rework metrics.
+5. *(Optional)* If `odoo-doctor` is installed, pass `--odoo-doctor` to `scan_weeds.py` (or run `odoo-doctor scan . --json`) to correlate churn hotspots with `odoo-doctor`'s 57 static/XML/security/upgrade rules and ranked `fix_priorities`.
 
 ### Step 2 — Select at Most 1–2 Recurring Weeds
 - Ignore one-off noise. Pick only patterns with **repeated churn** or systematic spread across recent code.
@@ -44,6 +45,7 @@ For full rule definitions, valid Odoo 20 exceptions, and the `.garden/rules.md` 
 Follow the escalation ladder in [reference/odoo-weeds.md](reference/odoo-weeds.md):
 1. Shared code structure / API → 2. Pylint / Flake8 / CI AST script → 3. Pre-commit hook / regression test → 4. Prose documentation (last resort).
 - Every new check **must include 2 fixtures**: one failing example and one passing example.
+- When the target repository already uses `odoo-doctor`, consider authoring the guardrail as an **`odoo-doctor` custom rule plugin** (`odoo-doctor rules new <slug>`, targeting `ODOO_DOCTOR_PLUGIN_API = 1` and enabled via `[plugins] enabled = true` in `odoo-doctor.toml`) as a first-class Tier 2 check.
 - Error messages must clearly state **which pattern, helper, or API to use instead**.
 - If you choose a tier below Tier 1–2, explain why under `Why not a higher tier`.
 
@@ -56,6 +58,7 @@ Follow the escalation ladder in [reference/odoo-weeds.md](reference/odoo-weeds.m
    ```
    **Missing proof or `UNPROVEN` → label `UNPROVEN`, stop immediately, do NOT open a Draft PR** (emit report only).
    *(For proactive rules without a single historical bugfix commit, use `--fixture-fail <fixture-file[:dest_rel]>` to inject a failing fixture into the temporary worktree and verify `--cmd` returns `FIXTURE_VERIFIED`.)*
+   *(The same `replay.py` command also works to prove an `odoo-doctor` custom rule plugin against a historical buggy commit or failing fixture.)*
 2. **Ratchet baseline (for wide blast radius)**:
    ```bash
    python3 ~/.agents/skills/odoo-gardener/scripts/ratchet.py should-ratchet --input /tmp/gardener-scan.json --rules <rule-id>

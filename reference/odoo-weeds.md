@@ -29,7 +29,7 @@ Default excluded directories: `.git`, `__pycache__`, `migrations`, `i18n`, `node
 For every weed, aim for the highest tier that holds; if choosing a lower tier, justify it under **Why not a higher tier**:
 
 1. **Tier 1 — Code Structure & Shared API** *(strongest)*: Make the mistake impossible via helper/base class design (e.g., an HTTP client wrapper with default `timeout`, shared secret-masking helper).
-2. **Tier 2 — Deterministic Static / CI Check**: Pylint-odoo / Flake8 / AST check in CI (with 2 pass/fail fixtures and a ratchet baseline if violations exceed 15 occurrences or 25 files).
+2. **Tier 2 — Deterministic Static / CI Check**: Pylint-odoo / Flake8 / AST check in CI, or an **`odoo-doctor` custom rule plugin** (`odoo-doctor rules new <slug>` using `odoo_doctor.plugin_api` v1), with 2 pass/fail fixtures and a ratchet baseline if violations exceed 15 occurrences or 25 files.
 3. **Tier 3 — Pre-commit Hook / Regression Test**: `.pre-commit-config.yaml` hook or dedicated regression unit test (e.g., query-count assertion).
 4. **Tier 4 — Written Rule (`AGENTS.md` / `CLAUDE.md`)** *(weakest — last resort)*: Use only for genuine judgment calls that cannot be checked mechanically.
 

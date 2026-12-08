@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -268,6 +269,68 @@ def test_three():
             hotspot_files = [h["file"] for h in report["churn_hotspots"]]
             self.assertIn("models/bad_code.py", hotspot_files)
             self.assertTrue(any("SyntaxError" in w for w in report["warnings"]))
+
+    def test_odoo_doctor_enrichment_and_missing_binary_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root)
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(root, "add", "app.py")
+            _git(root, "commit", "-m", "init")
+
+            # Missing binary should warn cleanly without crashing
+            with mock.patch("scan_weeds.shutil.which", return_value=None):
+                summary, warnings = scan_weeds.run_odoo_doctor(root)
+            self.assertIsNone(summary)
+            self.assertTrue(any("not found" in w for w in warnings))
+
+            # Present binary returning JSON should enrich report and format_human output
+            sample_json = json.dumps(
+                {
+                    "overall_score": 82.5,
+                    "modules": {
+                        "sale_custom": {
+                            "score": 82.5,
+                            "fix_priorities": [
+                                {
+                                    "rule": "duplicate-xml-id",
+                                    "file_path": "views/sale.xml",
+                                    "line": 12,
+                                    "roi": 10.0,
+                                    "score_gain": 4.7,
+                                    "fixable": False,
+                                },
+                                {
+                                    "rule": "missing-translation",
+                                    "file_path": "models/sale.py",
+                                    "line": 44,
+                                    "roi": 2.0,
+                                    "score_gain": 1.1,
+                                    "fixable": True,
+                                },
+                            ],
+                        }
+                    },
+                }
+            )
+            fake_proc = subprocess.CompletedProcess(
+                args=["odoo-doctor", "scan", str(root), "--json"],
+                returncode=1,
+                stdout=sample_json,
+                stderr="",
+            )
+            with mock.patch("scan_weeds.shutil.which", return_value="/usr/local/bin/odoo-doctor"), mock.patch(
+                "scan_weeds.subprocess.run", return_value=fake_proc
+            ):
+                report = scan_weeds.scan_repository(root, commits=5, include_odoo_doctor=True)
+
+            self.assertIn("odoo_doctor", report)
+            self.assertEqual(report["odoo_doctor"]["overall_score"], 82.5)
+            self.assertEqual(report["odoo_doctor"]["top_fix_priorities"][0]["rule"], "duplicate-xml-id")
+            rendered = scan_weeds.format_human(report)
+            self.assertIn("[Odoo Doctor]", rendered)
+            self.assertIn("overall_score: 82.5", rendered)
+            self.assertIn("duplicate-xml-id", rendered)
 
 
 class TestReplay(unittest.TestCase):

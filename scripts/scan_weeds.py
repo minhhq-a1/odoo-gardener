@@ -14,6 +14,7 @@ import fnmatch
 import io
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tokenize
@@ -771,11 +772,112 @@ def compute_churn_hotspots(
     return commit_count, hotspots, warnings
 
 
+def _extract_score_summary(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, (int, float)):
+        return {"overall": raw}
+    if isinstance(raw, dict):
+        overall = raw.get("overall")
+        if overall is None:
+            overall = raw.get("score")
+        out: dict[str, Any] = {}
+        if overall is not None:
+            out["overall"] = overall
+        if raw.get("label"):
+            out["label"] = raw["label"]
+        return out or None
+    return None
+
+
+def _rel_doctor_path(file_path: Any, repo_prefix: str) -> Any:
+    if isinstance(file_path, str) and repo_prefix and file_path.startswith(repo_prefix):
+        return file_path[len(repo_prefix):].lstrip("/")
+    return file_path
+
+
+def run_odoo_doctor(repo: Path) -> tuple[dict[str, Any] | None, list[str]]:
+    """Optionally run `odoo-doctor scan --json` and return compact scores & fix_priorities."""
+    exe = shutil.which("odoo-doctor")
+    if not exe:
+        return None, ["odoo-doctor not found on PATH; skipped --odoo-doctor enrichment."]
+    try:
+        proc = subprocess.run(
+            [exe, "scan", str(repo), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, [f"odoo-doctor scan failed: {exc}"]
+
+    if not proc.stdout.strip():
+        err = proc.stderr.strip() or f"exit {proc.returncode}"
+        return None, [f"odoo-doctor scan returned empty output ({err})."]
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return None, [f"odoo-doctor scan failed (exit {proc.returncode}): invalid JSON ({exc})."]
+    if not isinstance(data, dict):
+        return None, ["odoo-doctor scan returned unexpected JSON root."]
+
+    proj = (
+        _extract_score_summary(data.get("project_score"))
+        or _extract_score_summary(data.get("overall_score"))
+        or _extract_score_summary(data.get("score"))
+    )
+    overall_score = proj.get("overall") if proj else None
+    overall_label = proj.get("label") if proj else None
+
+    repo_prefix = str(repo.resolve()).rstrip("/") + "/"
+    modules_summary: dict[str, Any] = {}
+    raw_priorities: list[dict[str, Any]] = []
+    raw_modules = data.get("modules")
+    if isinstance(raw_modules, dict):
+        for mod_name, mod_data in raw_modules.items():
+            if not isinstance(mod_data, dict):
+                continue
+            modules_summary[str(mod_name)] = _extract_score_summary(mod_data.get("score"))
+            fps = mod_data.get("fix_priorities")
+            if isinstance(fps, list):
+                for item in fps:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_priorities.append(
+                        {
+                            "module": str(mod_name),
+                            "rule": item.get("rule"),
+                            "file_path": _rel_doctor_path(item.get("file_path"), repo_prefix),
+                            "line": item.get("line"),
+                            "roi": item.get("roi"),
+                            "score_gain": item.get("score_gain"),
+                            "fixable": item.get("fixable"),
+                        }
+                    )
+
+    def _priority_key(entry: dict[str, Any]) -> tuple[float, float]:
+        roi = entry.get("roi")
+        gain = entry.get("score_gain")
+        roi_val = float(roi) if isinstance(roi, (int, float)) else 0.0
+        gain_val = float(gain) if isinstance(gain, (int, float)) else 0.0
+        return (roi_val, gain_val)
+
+    raw_priorities.sort(key=_priority_key, reverse=True)
+    return (
+        {
+            "overall_score": overall_score,
+            "overall_label": overall_label,
+            "modules": modules_summary,
+            "top_fix_priorities": raw_priorities[:5],
+        },
+        [],
+    )
+
+
 def scan_repository(
     repo: Path,
     commits: int = 20,
     churn_threshold: int = 3,
     excludes: tuple[str, ...] = DEFAULT_EXCLUDES,
+    include_odoo_doctor: bool = False,
 ) -> dict[str, Any]:
     """Scan all Python files in repo and collect findings + churn hotspots."""
     findings: list[dict[str, Any]] = []
@@ -832,11 +934,16 @@ def scan_repository(
     )
     warnings.extend(churn_warnings)
 
+    doctor_summary: dict[str, Any] | None = None
+    if include_odoo_doctor:
+        doctor_summary, doctor_warnings = run_odoo_doctor(repo)
+        warnings.extend(doctor_warnings)
+
     by_category: dict[str, int] = collections.Counter(f["category"] for f in findings)
     by_rule: dict[str, int] = collections.Counter(f["rule"] for f in findings)
     affected_files = sorted({f["file"] for f in findings})
 
-    return {
+    report: dict[str, Any] = {
         "repo": str(repo.resolve()),
         "files_scanned": files_scanned,
         "commits_scanned": commits_scanned,
@@ -851,6 +958,9 @@ def scan_repository(
         },
         "warnings": warnings,
     }
+    if doctor_summary is not None:
+        report["odoo_doctor"] = doctor_summary
+    return report
 
 
 def update_watchlist(path: Path, report: dict[str, Any], today: str | None = None) -> list[tuple[str, int, str, str]]:
@@ -910,6 +1020,34 @@ def format_human(report: dict[str, Any]) -> str:
             lines.append(f"  - {rule}: {cnt} (e.g. {sample_str})")
         lines.append("")
 
+    doctor = report.get("odoo_doctor")
+    if isinstance(doctor, dict):
+        lines.append("[Odoo Doctor]")
+        if doctor.get("overall_score") is not None:
+            label = f" ({doctor['overall_label']})" if doctor.get("overall_label") else ""
+            lines.append(f"  - overall_score: {doctor['overall_score']}{label}")
+        modules = doctor.get("modules") or {}
+        if modules:
+            mod_parts = []
+            for name, info in sorted(modules.items()):
+                if isinstance(info, dict) and info.get("overall") is not None:
+                    lbl = f" ({info['label']})" if info.get("label") else ""
+                    mod_parts.append(f"{name}: {info['overall']}{lbl}")
+                elif info is not None:
+                    mod_parts.append(f"{name}: {info}")
+            if mod_parts:
+                lines.append(f"  - modules: {', '.join(mod_parts)}")
+        priorities = doctor.get("top_fix_priorities") or []
+        if priorities:
+            lines.append("  - top_fix_priorities:")
+            for item in priorities:
+                lines.append(
+                    f"    * [{item.get('module')}] {item.get('rule')} at "
+                    f"{item.get('file_path')}:{item.get('line')} "
+                    f"(roi={item.get('roi')}, gain={item.get('score_gain')})"
+                )
+        lines.append("")
+
     if report["warnings"]:
         lines.append("Warnings:")
         for w in report["warnings"]:
@@ -927,6 +1065,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--churn-threshold", type=int, default=3, help="Min touches to flag hotspot (default: 3)")
     parser.add_argument("--exclude", action="append", default=[], help="Additional glob/dir to exclude (repeatable)")
     parser.add_argument("--json", action="store_true", help="Output JSON")
+    parser.add_argument(
+        "--odoo-doctor",
+        action="store_true",
+        help="Optionally run `odoo-doctor scan --json` if installed and merge health scores & fix_priorities into the report.",
+    )
     parser.add_argument(
         "--watchlist",
         help="TSV file to record recurring rules across runs (dry-run: use a path OUTSIDE the repo, "
@@ -948,6 +1091,7 @@ def main(argv: list[str] | None = None) -> int:
         commits=args.commits,
         churn_threshold=args.churn_threshold,
         excludes=excludes,
+        include_odoo_doctor=args.odoo_doctor,
     )
     if args.watchlist:
         update_watchlist(Path(args.watchlist).expanduser(), report)

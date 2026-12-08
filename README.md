@@ -68,6 +68,17 @@ python3 ~/.agents/skills/odoo-gardener/scripts/scan_weeds.py \
 
 Copy [`reference/github-actions-gardener.yml`](reference/github-actions-gardener.yml) into your repository's `.github/workflows/odoo-gardener.yml`. The workflow separates the untrusted scan/agent stage from an independent verification gate (`guard_patch.py`, `replay.py`, repo lint/tests) before publishing any Draft PR.
 
+## Works Great with Odoo Doctor
+
+`odoo-gardener` pairs naturally with [Odoo Doctor](https://github.com/minhhq-a1/odoo-doctor) (0–100 module health scoring + 57 static/XML/security/upgrade rules):
+
+1. **Correlate churn with health scores** (optional): pass `--odoo-doctor` when `odoo-doctor` is installed to merge `overall_score`, per-module scores, and top `fix_priorities` into your gardening scan:
+   ```bash
+   python3 ~/.agents/skills/odoo-gardener/scripts/scan_weeds.py \
+     --repo /path/to/odoo-repo --commits 20 --odoo-doctor
+   ```
+2. **Promote recurring weeds into `odoo-doctor` custom rules**: scaffold a plugin with `odoo-doctor rules new <slug>` (`odoo_doctor.plugin_api` v1) as a Tier 2 guardrail, then prove it catches past bugs with `scripts/replay.py`.
+
 ## Repository Layout
 
 ```text
