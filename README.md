@@ -29,7 +29,7 @@ Instead of letting `AGENTS.md` or `CLAUDE.md` grow into walls of prose instructi
 Clone directly into your agent skills directory (`~/.agents/skills/odoo-gardener`, compatible with Antigravity, Codex CLI, Claude Code, and Cursor):
 
 ```bash
-git clone https://github.com/<your-username>/odoo-gardener.git ~/.agents/skills/odoo-gardener
+git clone https://github.com/minhhq-a1/odoo-gardener.git ~/.agents/skills/odoo-gardener
 ```
 
 Verify the bundled scripts and tests:
